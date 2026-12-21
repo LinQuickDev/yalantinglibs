@@ -810,8 +810,11 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
     }
     ~timer_guard() {
       if (dur_.count() > 0 && self->socket_->is_timeout_ == false) {
-        std::error_code ignore_ec;
-        self->timer_.cancel(ignore_ec);
+        try {
+          self->timer_.cancel();
+        } catch (const asio::system_error &) {
+          // The former cancel(ignore_ec) also ignored cancellation failures.
+        }
       }
     }
     coro_http_client *self;
@@ -2033,7 +2036,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
   std::error_code handle_header(resp_data &data, http_parser &parser,
                                 size_t header_size) {
     // parse header
-    const char *data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
+    const char *data_ptr = static_cast<const char *>(head_buf_.data().data());
 
     int parse_ret = parser.parse_response(data_ptr, header_size, 0);
 #ifdef INJECT_FOR_HTTP_CLIENT_TEST
@@ -2099,7 +2102,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
         is_keep_alive = true;
         if (head_buf_.size() > 0) {
           const char *data_ptr =
-              asio::buffer_cast<const char *>(head_buf_.data());
+              static_cast<const char *>(head_buf_.data().data());
           chunked_buf_.sputn(data_ptr, head_buf_.size());
           head_buf_.consume(head_buf_.size());
         }
@@ -2112,7 +2115,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
         is_keep_alive = true;
         if (head_buf_.size() > 0) {
           const char *data_ptr =
-              asio::buffer_cast<const char *>(head_buf_.data());
+              static_cast<const char *>(head_buf_.data().data());
           chunked_buf_.sputn(data_ptr, head_buf_.size());
           head_buf_.consume(head_buf_.size());
         }
@@ -2152,7 +2155,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
         // Now get entire content, additional data will discard.
         // copy body.
         if (content_len > 0) {
-          auto data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
+          auto data_ptr = static_cast<const char *>(head_buf_.data().data());
           if (is_out_buf) {
             memcpy(out_buf_.data(), data_ptr, content_len);
           }
@@ -2170,7 +2173,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
       size_t part_size = head_buf_.size();
       size_t size_to_read = content_len - part_size;
 
-      auto data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
+      auto data_ptr = static_cast<const char *>(head_buf_.data().data());
       if (is_out_buf) {
         memcpy(out_buf_.data(), data_ptr, part_size);
       }
@@ -2225,7 +2228,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
         }
       }
       else {
-        data_ptr = asio::buffer_cast<const char *>(head_buf_.data());
+        data_ptr = static_cast<const char *>(head_buf_.data().data());
       }
 
       if (is_ranges) {
@@ -2350,7 +2353,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
       size_t buf_size = chunked_buf_.size();
       size_t additional_size = buf_size - size;
       const char *data_ptr =
-          asio::buffer_cast<const char *>(chunked_buf_.data());
+          static_cast<const char *>(chunked_buf_.data().data());
       std::string_view size_str(data_ptr, size - CRCF.size());
       auto chunk_size = hex_to_int(size_str);
       chunked_buf_.consume(size);
@@ -2378,7 +2381,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
         break;
       }
 
-      data_ptr = asio::buffer_cast<const char *>(chunked_buf_.data());
+      data_ptr = static_cast<const char *>(chunked_buf_.data().data());
       if (chunked_cb_) {
         co_await chunked_cb_(std::string_view(data_ptr, chunk_size));
       }
@@ -2419,16 +2422,14 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
       port_ = proxy_port_.empty() ? u.get_port() : proxy_port_;
       if (eps->empty()) {
         CINATRA_LOG_TRACE << "start resolve host: " << host_ << ":" << port_;
-        auto [ec, iter] = co_await coro_io::async_resolve(
+        auto [ec, results] = co_await coro_io::async_resolve(
             &executor_wrapper_, socket_->impl_, host_, port_);
         if (ec) {
           co_return resp_data{ec, 404};
         }
         else {
-          asio::ip::tcp::resolver::iterator end;
-          while (iter != end) {
-            eps->push_back(iter->endpoint());
-            ++iter;
+          for (const auto &entry : results) {
+            eps->push_back(entry.endpoint());
           }
           if (eps->empty()) [[unlikely]] {
             co_return resp_data{std::make_error_code(std::errc::not_connected),
@@ -2589,7 +2590,10 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
   async_simple::coro::Lazy<resp_data> async_read_ws() {
     resp_data data{};
 
-    head_buf_.consume(head_buf_.size());
+    // Whatever is already buffered is the start of the next frame: connect()
+    // reads the 101 response with async_read_until, which can read past it, so
+    // frames a server writes as soon as it upgrades land here. Read only what
+    // is missing, and consume only what is parsed.
     std::shared_ptr sock = socket_;
     asio::streambuf &read_buf = sock->head_buf_;
     bool has_init_ssl = false;
@@ -2597,30 +2601,38 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
     has_init_ssl = has_init_ssl_;
 #endif
     websocket ws{};
+    size_t header_len = ws.left_header_len();
     while (true) {
-      if (auto [ec, _] = co_await async_read_ws(
-              sock, read_buf, ws.left_header_len(), has_init_ssl);
-          ec) {
-        if (socket_->is_timeout_) {
-          co_return resp_data{make_error_code(http_errc::request_timeout), 404};
-        }
-        data.net_err = ec;
-        data.status = 404;
+      if (read_buf.size() < header_len) {
+        if (auto [ec, _] = co_await async_read_ws(
+                sock, read_buf, header_len - read_buf.size(), has_init_ssl);
+            ec) {
+          // A partial frame must not be parsed by the next read.
+          read_buf.consume(read_buf.size());
+          if (socket_->is_timeout_) {
+            co_return resp_data{make_error_code(http_errc::request_timeout),
+                                404};
+          }
+          data.net_err = ec;
+          data.status = 404;
 
-        if (sock->has_closed_) {
+          if (sock->has_closed_) {
+            co_return data;
+          }
+
+          close_socket(*sock);
           co_return data;
         }
-
-        close_socket(*sock);
-        co_return data;
       }
 
-      const char *data_ptr = asio::buffer_cast<const char *>(read_buf.data());
-      auto ret = ws.parse_header(data_ptr, read_buf.size(), false);
+      const char *data_ptr = static_cast<const char *>(read_buf.data().data());
+      auto ret = ws.parse_header(data_ptr, header_len, false);
       if (ret == ws_header_status::incomplete) {
+        header_len += ws.left_header_len();
         continue;
       }
       else if (ret == ws_header_status::error) {
+        read_buf.consume(read_buf.size());
         data.net_err = std::make_error_code(std::errc::protocol_error);
         data.status = 404;
         close_socket(*sock);
@@ -2630,26 +2642,31 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
       frame_header *header = (frame_header *)data_ptr;
       bool is_close_frame = header->opcode == opcode::close;
 
-      read_buf.consume(read_buf.size());
+      read_buf.consume(header_len);
 
       size_t payload_len = ws.payload_length();
+      const size_t frame_payload_len = payload_len;
 
-      if (auto [ec, size] =
-              co_await async_read_ws(sock, read_buf, payload_len, has_init_ssl);
-          ec) {
-        data.net_err = ec;
-        data.status = 404;
-        close_socket(*sock);
-        co_return data;
+      if (read_buf.size() < payload_len) {
+        if (auto [ec, _] = co_await async_read_ws(
+                sock, read_buf, payload_len - read_buf.size(), has_init_ssl);
+            ec) {
+          read_buf.consume(read_buf.size());
+          data.net_err = ec;
+          data.status = 404;
+          close_socket(*sock);
+          co_return data;
+        }
       }
 
-      data_ptr = asio::buffer_cast<const char *>(read_buf.data());
+      data_ptr = static_cast<const char *>(read_buf.data().data());
 #ifdef CINATRA_ENABLE_GZIP
       if (is_server_support_ws_deflate_ && enable_ws_deflate_) {
         inflate_str_.clear();
         if (!cinatra::gzip_codec::inflate({data_ptr, payload_len},
                                           inflate_str_)) {
           CINATRA_LOG_ERROR << "uncompuress data error";
+          read_buf.consume(read_buf.size());
           data.status = 404;
           data.net_err = std::make_error_code(std::errc::protocol_error);
           co_return data;
@@ -2667,7 +2684,7 @@ class coro_http_client : public std::enable_shared_from_this<coro_http_client> {
       data.status = 200;
       data.resp_body = {data_ptr, payload_len};
 
-      read_buf.consume(read_buf.size());
+      read_buf.consume(frame_payload_len);
 
       if (is_close_frame) {
         std::string reason = "close";

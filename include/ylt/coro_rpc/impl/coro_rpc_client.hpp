@@ -249,6 +249,13 @@ class coro_rpc_client {
     std::string host;
     std::string port;
     std::string local_ip;
+    // Upper bound a server may declare for one response body or attachment.
+    // Zero keeps the historical behavior: the buffer is sized from the length
+    // in the response header without checking it first. A non-zero limit
+    // fails the call with errc::message_too_large before any buffer is
+    // allocated.
+    uint64_t max_response_body_bytes = 0;
+    uint64_t max_response_attachment_bytes = 0;
     std::variant<tcp_config
 #ifdef YLT_ENABLE_SSL
                  ,
@@ -641,6 +648,9 @@ class coro_rpc_client {
 #endif
     control_->socket_wrapper_.set_local_ip(config_.local_ip);
     control_->client_id = config_.client_id;
+    control_->max_response_body_bytes = config_.max_response_body_bytes;
+    control_->max_response_attachment_bytes =
+        config_.max_response_attachment_bytes;
     return std::visit(
         [this](auto &socket_config) {
           return init_socket_wrapper(socket_config);
@@ -1169,6 +1179,9 @@ class coro_rpc_client {
     co_return reset_ok;
   }
   static bool is_ok(coro_rpc::err_code ec) noexcept { return !ec; }
+  static bool is_canceled(coro_rpc::err_code ec) noexcept {
+    return ec == errc::operation_canceled;
+  }
 
   template <typename Socket>
   [[nodiscard]] async_simple::coro::Lazy<coro_rpc::err_code> connect_impl(
@@ -1204,21 +1217,24 @@ class coro_rpc_client {
       eps = &eps_tmp;
     }
     std::error_code ec;
-    asio::ip::tcp::resolver::iterator iter;
+    asio::ip::tcp::resolver::results_type results;
     if (eps->empty()) {
       ELOG_TRACE << "start resolve host: " << config_.host << ":"
                  << config_.port << ", client_id: " << config_.client_id;
-      std::tie(ec, iter) = co_await coro_io::async_resolve(
+      std::tie(ec, results) = co_await coro_io::async_resolve(
           control_->executor_, config_.host, config_.port);
       if (ec) {
-        ELOG_WARN << "client_id " << config_.client_id
-                  << " async_resolve failed:" << ec.message();
+        if (is_expected_close_error(ec)) {
+          ELOG_DEBUG << "client_id " << config_.client_id
+                     << " async_resolve canceled on shutdown";
+          co_return errc::operation_canceled;
+        }
+        ELOG_WARN << "client_id " << config_.client_id << " async_resolve "
+                  << config_.host << " failed: " << ec.message();
         co_return errc::not_connected;
       }
-      asio::ip::tcp::resolver::iterator end;
-      while (iter != end) {
-        eps->push_back(iter->endpoint());
-        ++iter;
+      for (const auto &entry : results) {
+        eps->push_back(entry.endpoint());
       }
       if (eps->empty()) [[unlikely]] {
         co_return errc::not_connected;
@@ -1235,15 +1251,37 @@ class coro_rpc_client {
     ec = co_await control_->socket_wrapper_.visit([eps](auto &fresh_soc) {
       return coro_io::async_connect(fresh_soc, *eps);
     });
-    std::error_code ignore_ec;
-    timer_->cancel(ignore_ec);
+    timer_->cancel();
     if (control_->is_timeout_) {
-      ELOG_WARN << "client_id " << config_.client_id << " connect timeout";
+      ELOG_WARN << "client_id " << config_.client_id << " connect timeout"
+                << ", remote: " << config_.host << ":" << config_.port;
       co_return errc::timed_out;
     }
     else if (ec) {
+      if (is_expected_close_error(ec)) {
+        ELOG_DEBUG << "client_id " << config_.client_id
+                   << " connect canceled on shutdown";
+        co_return errc::operation_canceled;
+      }
+      ELOG_WARN << "client_id " << config_.client_id << " connect to "
+                << config_.host << ":" << config_.port
+                << " failed: " << ec.message();
+      co_return errc::not_connected;
+    }
+    // Endpoint-list connect may reopen the socket, losing pre-connect options.
+    // Reapply the RPC client's TCP policy to the actual connected socket.
+    std::visit(
+        [&](const auto &socket_config) {
+          if constexpr (requires { socket_config.enable_tcp_no_delay; }) {
+            control_->socket_wrapper_.socket()->set_option(
+                asio::ip::tcp::no_delay(socket_config.enable_tcp_no_delay), ec);
+          }
+        },
+        config_.socket_config);
+    if (ec) {
       ELOG_WARN << "client_id " << config_.client_id
-                << " failed:" << ec.message();
+                << " failed to configure TCP_NODELAY: " << ec.message();
+      close_socket_async(control_);
       co_return errc::not_connected;
     }
     ELOG_INFO << "connect successful, remote addr: "
@@ -1520,6 +1558,9 @@ class coro_rpc_client {
     std::atomic<uint32_t> recving_cnt_ = 0;
     std::atomic<bool> recv_running_ = false;
     uint64_t client_id = 0;
+    // Copied from config, so they are 0 (unlimited) unless the client opts in.
+    uint64_t max_response_body_bytes = 0;
+    uint64_t max_response_attachment_bytes = 0;
     control_t(coro_io::ExecutorWrapper<> *executor, bool is_timeout,
               const std::string &local_ip)
         : is_timeout_(is_timeout),
@@ -1564,6 +1605,12 @@ class coro_rpc_client {
 
 #ifdef UNIT_TEST_INJECT
  public:
+  bool tcp_no_delay() {
+    asio::ip::tcp::no_delay option;
+    control_->socket_wrapper_.socket()->get_option(option);
+    return option.value();
+  }
+
   coro_rpc::err_code sync_connect(const std::string &host,
                                   const std::string &port) {
     return async_simple::coro::syncAwait(connect(host, port));
@@ -1623,6 +1670,11 @@ class coro_rpc_client {
     }
     for (auto &handler : handlers) handler->local_error(errc);
   }
+  // A zero limit means unlimited, which keeps the historical behavior.
+  static bool response_exceeds_limit(uint64_t length, uint64_t limit) {
+    return limit != 0 && length > limit;
+  }
+
   template <typename Socket>
   static async_simple::coro::Lazy<void> recv(
       std::shared_ptr<control_t> controller, Socket &socket) {
@@ -1637,7 +1689,7 @@ class coro_rpc_client {
           header, std::string_view{buffer, buffer + sizeof(buffer)});
       assert(!ec);
       if (ret.first) {
-        if (ret.first != asio::error::eof) {
+        if (!is_expected_close_error(ret.first)) {
           ELOG_ERROR << "read rpc head failed, error msg:"
                      << ret.first.message()
                      << ". close the socket.value=" << ret.first.value()
@@ -1664,6 +1716,16 @@ class coro_rpc_client {
       ELOG_TRACE << "find request ID: " << header.seq_num
                  << ". start notify response handler"
                  << ", client_id: " << controller->client_id;
+      if (response_exceeds_limit(header.length,
+                                 controller->max_response_body_bytes) ||
+          response_exceeds_limit(header.attach_length,
+                                 controller->max_response_attachment_bytes)) {
+        ELOG_ERROR << "response exceeds the configured size limit, body: "
+                   << header.length << ", attachment: " << header.attach_length
+                   << ", client_id: " << controller->client_id;
+        ret.first = std::make_error_code(std::errc::message_size);
+        break;
+      }
       uint32_t body_len = header.length;
       struct_pack::detail::resize(
           controller->resp_buffer_.read_buf_,
@@ -1816,6 +1878,10 @@ class coro_rpc_client {
           ret.value() == static_cast<int>(std::errc::timed_out)) {
         co_return coro_rpc::unexpected<rpc_error>{
             rpc_error{errc::timed_out, ret.message()}};
+      }
+      else if (ret.value() == static_cast<int>(std::errc::message_size)) {
+        co_return coro_rpc::unexpected<rpc_error>{
+            rpc_error{errc::message_too_large, ret.message()}};
       }
       else {
         co_return coro_rpc::unexpected<rpc_error>{
@@ -2075,6 +2141,12 @@ class coro_rpc_client {
       close();
       if (control_->is_timeout_) {
         co_return rpc_error{errc::timed_out};
+      }
+      else if (is_expected_close_error(ret.first)) {
+        ELOG_DEBUG << "write canceled: " << ret.first.message()
+                   << ", client_id: " << config_.client_id
+                   << ", request ID: " << id;
+        co_return rpc_error{errc::operation_canceled, ret.first.message()};
       }
       else {
         ELOG_ERROR << "write error: " << ret.first.value() << ", "
